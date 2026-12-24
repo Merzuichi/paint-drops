@@ -17,6 +17,10 @@ window.SDK = (() => {
   const B = () => window.bridge;
   let ready = false, mock = true, adOpen = false, platformPaused = false, audioEnabled = true;
   let saveTimer = 0, lastRewardedAt = 0, pendingSave = null;
+  // заглушка рекламы (и награда за неё) — только на машине разработчика. На площадке, которую Bridge
+  // не узнал или где он не загрузился, рекламы и кнопок за неё просто нет: даром награду не раздаём.
+  const DEV = /^(localhost|127\.0\.0\.1|)$/.test(location.hostname);
+  let bannerWanted = false;
   let gpActive = false, gpAdPaused = false;
   const listeners = { pause: [], resume: [], audio: [] };
   const emit = (ev, v) => listeners[ev].forEach(f => { try { f(v); } catch (e) {} });
@@ -45,11 +49,22 @@ window.SDK = (() => {
     if (gpActive) { gpAdPaused = true; send('level_paused'); }
     flushSave();                      // показ может закончиться закрытием вкладки
     adOpen = true; emit('pause');
+    applyBanner();                    // баннер и полноэкранная реклама одновременно не висят
   }
   function adEnd() {
     if (!adOpen) return;
     adOpen = false; emit('resume');
+    applyBanner();
     if (gpAdPaused) { gpAdPaused = false; send('level_resumed'); }
+  }
+
+  function applyBanner() {
+    if (!ready || mock) return;
+    const a = B().advertisement;
+    try {
+      if (!a.isBannerSupported) return;
+      if (bannerWanted && !adOpen) a.showBanner('bottom', 'menu_banner'); else a.hideBanner();
+    } catch (e) {}
   }
 
   // отложенная запись сохранения: пишем сразу, если вкладку вот-вот закроют
@@ -76,19 +91,24 @@ window.SDK = (() => {
   }
 
   // один обработчик состояний на весь сеанс, колбэк текущего показа хранится тут
-  let rewardedCb = null, interCb = null, interLoading = false;
+  let rewardedCb = null, interCb = null, interLoading = false, interId = 0;
   function wireAds() {
     const b = B();
     b.advertisement.on(b.EVENT_NAME.REWARDED_STATE_CHANGED, state => {
       const cb = rewardedCb;
-      if (!cb) return;
+      if (!cb) {                      // показ начался после нашего тайм-аута: паузу и звук всё равно держим
+        if (state === 'opened') adStart();
+        else if ((state === 'closed' || state === 'failed') && adOpen) { lastRewardedAt = Date.now(); adEnd(); }
+        return;
+      }
       if (state === 'loading') cb.started = true;
       else if (state === 'opened') { cb.started = cb.opened = true; adStart(); }
       else if (state === 'rewarded') cb.got = true;
       else if (state === 'closed' || state === 'failed') {
         rewardedCb = null;
         adEnd();
-        if (cb.got) { lastRewardedAt = Date.now(); api.event('ad_rewarded_done', { place: cb.place }); cb.onReward(); }
+        if (cb.opened) lastRewardedAt = Date.now();   // и при досрочном закрытии: вторую рекламу подряд не показываем
+        if (cb.got) { api.event('ad_rewarded_done', { place: cb.place }); cb.onReward(); }
         // onFail зовём и при досрочном закрытии: именно он разблокирует кнопку
         else cb.onFail(state === 'failed' || !cb.opened ? 'failed' : 'closed');
       }
@@ -111,7 +131,7 @@ window.SDK = (() => {
     get audioEnabled() { return audioEnabled; },
     get platform() { return ready ? B().platform.id : 'none'; },
     // кнопки за рекламу показываем только там, где площадка умеет rewarded
-    get rewardedSupported() { return mock || !!B().advertisement.isRewardedSupported; },
+    get rewardedSupported() { return ready && !mock ? !!B().advertisement.isRewardedSupported : DEV; },
     get leaderboardSupported() { return !mock && B().leaderboards && B().leaderboards.type !== 'not_available'; },
     on(ev, f) { listeners[ev].push(f); },
 
@@ -150,22 +170,28 @@ window.SDK = (() => {
     // Сразу после досмотренного rewarded не показываем — игрок только что смотрел рекламу добровольно.
     interstitial(done, place = 'level_completed') {
       if (Date.now() - lastRewardedAt < 45000) return done();
-      if (!ready) return done();
+      if (adOpen || rewardedCb) return done();      // реклама уже идёт — вторую не просим
+      if (interCb) { interCb = done; return; }      // показ уже запрошен: ждём его, второго запроса нет
+      if (!ready || (mock && !DEV)) return done();
       if (mock) return fakeAd('interstitial · ' + place, 700, done);
       const b = B();
       if (!b.advertisement.isInterstitialSupported) return done();
       interCb = done; interLoading = false;
+      const id = ++interId;
       try { b.advertisement.showInterstitial(place); } catch (e) { interCb = null; done(); return; }
       // площадка молча пропустила показ (кулдаун) — состояние не придёт, не держим игрока;
       // если реклама грузится — ждём дольше, но не бесконечно
-      const giveUp = () => { if (interCb === done && !adOpen) { interCb = null; done(); } };
+      const giveUp = () => { if (id === interId && interCb && !adOpen) { const cb = interCb; interCb = null; cb(); } };
       setTimeout(() => { if (!interLoading) giveUp(); }, 1200);
       setTimeout(giveUp, 8000);
     },
     rewarded(onReward, place = 'reward', onFail) {
       api.event('ad_rewarded_request', { place });
-      if (!ready || mock) return fakeAd('rewarded · ' + place, 1000, () => { lastRewardedAt = Date.now(); api.event('ad_rewarded_done', { place }); onReward(); });
-      if (rewardedCb) return;      // уже идёт показ
+      if (adOpen || rewardedCb || interCb) { if (onFail) onFail('closed'); return; }   // одна реклама за раз
+      if (!ready || mock) {
+        if (!DEV) { if (onFail) onFail('failed'); else api.onAdFail(); return; }
+        return fakeAd('rewarded · ' + place, 1000, () => { lastRewardedAt = Date.now(); api.event('ad_rewarded_done', { place }); onReward(); });
+      }
       // Отказ (нет рекламы, ошибка, площадка промолчала) — игрок должен это увидеть, а не жать в пустоту.
       // reason: 'failed' — показа не было (нет рекламы, ошибка, площадка промолчала);
       //         'closed' — игрок закрыл досрочно и сам знает, что награды нет.
@@ -185,14 +211,7 @@ window.SDK = (() => {
     // что показать, если реклама не досмотрена/недоступна (игра подставляет своё сообщение)
     onAdFail() {},
     // Sticky-баннер: только в меню, где он ничего не перекрывает. В игре — прячем.
-    banner(show) {
-      if (!ready || mock) return;
-      const a = B().advertisement;
-      try {
-        if (!a.isBannerSupported) return;
-        if (show) a.showBanner('bottom', 'menu_banner'); else a.hideBanner();
-      } catch (e) {}
-    },
+    banner(show) { bannerWanted = !!show; applyBanner(); },
 
     // ---------- сохранения через Bridge Storage ----------
     loadCloud() {
