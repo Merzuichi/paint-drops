@@ -325,68 +325,124 @@ function buildLevel(art, P, seed) {
   return { ...L, tubes, counts, ice, locks, totalCells: cells.reduce((a, b) => a + b, 0) };
 }
 
-// PNG → арт: 16 px, палитра до 5 цветов (k-means), фон по краям — в пустоту
+// Картинка → арт. Готовый пиксель-арт переносится точно; фото и рисунки: клетка берёт главный цвет своего
+// участка (а не среднее — от него каша), палитра подбирается в Oklab — так, как цвета различает глаз.
+const PHOTO_SIDE = 40, PHOTO_COLORS = 8, PIXEL_MAX = 40;
+const toLab = (r, g, b) => {
+  const f = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  r = f(r); g = f(g); b = f(b);
+  const l = Math.cbrt(0.4122 * r + 0.5363 * g + 0.0515 * b), m = Math.cbrt(0.2119 * r + 0.6807 * g + 0.1074 * b), s = Math.cbrt(0.0883 * r + 0.2817 * g + 0.63 * b);
+  return [0.2105 * l + 0.7936 * m - 0.0041 * s, 1.978 * l - 2.4286 * m + 0.4506 * s, 0.026 * l + 0.7828 * m - 0.8087 * s];
+};
+const labD = (a, b) => (a[0] - b[0]) ** 2 + 1.6 * ((a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2);
+function imgPixels(img, w, h) {
+  let src = img, sw = img.width, sh = img.height;
+  const step = (tw, th) => {
+    const c = document.createElement('canvas'); c.width = tw; c.height = th;
+    const x = c.getContext('2d', { willReadFrequently: true }); x.imageSmoothingQuality = 'high'; x.drawImage(src, 0, 0, tw, th);
+    src = c; sw = tw; sh = th; return x;
+  };
+  while (sw > w * 2 && sh > h * 2) step(Math.ceil(sw / 2), Math.ceil(sh / 2));   // уменьшаем вдвое за шаг, иначе рябит
+  return step(w, h).getImageData(0, 0, w, h).data;
+}
+// размер «пикселя» у увеличенного пиксель-арта: 1 — картинка и так мелкая, 0 — это не пиксель-арт
+function pixelBlock(img) {
+  const { width: W0, height: H0 } = img, M = Math.max(W0, H0);
+  if (M <= PIXEL_MAX) return 1;
+  if (M > 2400) return 0;
+  const d = imgPixels(img, W0, H0);
+  for (let s = Math.floor(Math.min(W0, H0) / 6); s >= 2; s--) {
+    if (W0 % s || H0 % s || M / s > PIXEL_MAX) continue;
+    let bad = 0, n = 0;
+    const st = Math.max(1, Math.floor(s / 4)), lim = W0 * H0 / (st * st) * 0.02;
+    for (let y = 0; y < H0 && bad <= lim; y += st) for (let x = 0; x < W0; x += st) {
+      const i = (y * W0 + x) * 4, j = ((y - y % s + (s >> 1)) * W0 + x - x % s + (s >> 1)) * 4;
+      n++;
+      if (Math.abs(d[i] - d[j]) + Math.abs(d[i + 1] - d[j + 1]) + Math.abs(d[i + 2] - d[j + 2]) + Math.abs(d[i + 3] - d[j + 3]) > 48) bad++;
+    }
+    if (bad <= n * 0.02) return s;
+  }
+  return 0;
+}
 function imgToArt(img) {
-  const sc = 16 / Math.max(img.width, img.height);
-  const w = Math.max(6, Math.round(img.width * sc)), h = Math.max(6, Math.round(img.height * sc));
-  const c = document.createElement('canvas');
-  c.width = w; c.height = h;
-  const x = c.getContext('2d');
-  x.drawImage(img, 0, 0, w, h);
-  const d = x.getImageData(0, 0, w, h).data;
-  const px = [];
-  let alpha = false;
-  for (let i = 0; i < w * h; i++) {
-    if (d[i * 4 + 3] < 128) { alpha = true; px.push(null); } else px.push([d[i * 4], d[i * 4 + 1], d[i * 4 + 2]]);
+  const M = Math.max(img.width, img.height), block = pixelBlock(img), S = block ? 1 : 8;   // S×S проб на клетку
+  const sc = block ? 1 / block : PHOTO_SIDE / M;
+  const w = Math.max(6, Math.round(img.width * sc)), h = Math.max(6, Math.round(img.height * sc)), n = w * h;
+  let d;
+  if (block > 1) {   // берём середину каждого блока без сглаживания
+    const full = imgPixels(img, img.width, img.height);
+    d = new Uint8ClampedArray(n * 4);
+    for (let i = 0; i < n; i++) { const j = ((Math.floor(i / w) * block + (block >> 1)) * img.width + (i % w) * block + (block >> 1)) * 4; for (let k = 0; k < 4; k++) d[i * 4 + k] = full[j + k]; }
+  } else d = imgPixels(img, w * S, h * S);
+  const N = w * S * h * S, lab = new Array(N);
+  let count = 0;
+  for (let i = 0; i < N; i++) if (d[i * 4 + 3] >= 128) { lab[i] = toLab(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]); count++; }
+  if (count < 10 * S * S) return null;
+  if (!block) {        // блёклые и тёмные фото: растягиваем яркость и чуть поднимаем насыщенность
+    const ls = lab.filter(Boolean).map(p => p[0]).sort((a, b) => a - b), lo = ls[Math.floor(ls.length * 0.01)], hi = ls[Math.floor(ls.length * 0.99)];
+    const k = hi - lo > 0.15 ? Math.min(1.5, 0.86 / (hi - lo)) : 1, mid = (lo + hi) / 2, to = mid + (0.56 - mid) * 0.5;
+    for (const p of lab) if (p) { p[0] = Math.max(0, Math.min(1, to + (p[0] - mid) * k)); p[1] *= 1.15; p[2] *= 1.15; }
   }
-  const pts = px.filter(Boolean);
-  if (pts.length < 10) return null;
-  const d2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
-  const cent = [pts[Math.floor(pts.length / 2)].slice()];
-  while (cent.length < 5) {
-    let best = null, bd = -1;
-    for (const p of pts) { const m = Math.min(...cent.map(cc => d2(p, cc))); if (m > bd) { bd = m; best = p; } }
-    if (bd < 900) break;
-    cent.push(best.slice());
+  // гистограмма цветов; корень из частоты — чтобы глаза и губы не проиграли большому фону
+  const bins = new Map();
+  for (const p of lab) if (p) {
+    const key = Math.round(p[0] * 32) * 10000 + Math.round((p[1] + 0.5) * 50) * 100 + Math.round((p[2] + 0.5) * 50);
+    const b = bins.get(key); if (b) { b[0] += p[0]; b[1] += p[1]; b[2] += p[2]; b[3]++; } else bins.set(key, [p[0], p[1], p[2], 1]);
   }
-  const lab = new Array(px.length).fill(-1);
-  for (let it = 0; it < 12; it++) {
+  const pts = [...bins.values()].filter(b => block || b[3] > count * 0.0004).map(b => ({ p: [b[0] / b[3], b[1] / b[3], b[2] / b[3]], w: Math.pow(b[3], 0.6) }));
+  if (!pts.length) return null;
+  const near = (p, C) => { let bi = 0, bd = Infinity; for (let j = 0; j < C.length; j++) { const v = labD(p, C[j]); if (v < bd) { bd = v; bi = j; } } return [bi, bd]; };
+  let cent = [pts.reduce((a, b) => b.w > a.w ? b : a).p.slice()];
+  while (cent.length < PHOTO_COLORS) {
+    let best = null, bv = 0;
+    for (const q of pts) { const dd = near(q.p, cent)[1], v = dd * Math.sqrt(q.w); if (dd > 0.0025 && v > bv) { bv = v; best = q; } }
+    if (!best) break;
+    cent.push(best.p.slice());
+  }
+  for (let it = 0; it < 20; it++) {
     const sum = cent.map(() => [0, 0, 0, 0]);
-    px.forEach((p, i) => {
-      if (!p) return;
-      let bi = 0, bd = Infinity;
-      cent.forEach((cc, j) => { const v = d2(p, cc); if (v < bd) { bd = v; bi = j; } });
-      lab[i] = bi;
-      const s = sum[bi]; s[0] += p[0]; s[1] += p[1]; s[2] += p[2]; s[3]++;
-    });
+    for (const q of pts) { const s = sum[near(q.p, cent)[0]]; s[0] += q.p[0] * q.w; s[1] += q.p[1] * q.w; s[2] += q.p[2] * q.w; s[3] += q.w; }
     sum.forEach((s, j) => { if (s[3]) cent[j] = [s[0] / s[3], s[1] / s[3], s[2] / s[3]]; });
   }
-  if (!alpha) {
-    const isBorder = i => { const r = Math.floor(i / w), cc = i % w; return r === 0 || cc === 0 || r === h - 1 || cc === w - 1; };
-    const cnt = {};
-    for (let i = 0; i < px.length; i++) if (isBorder(i)) cnt[lab[i]] = (cnt[lab[i]] || 0) + 1;
-    const bg = +Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a])[0];
-    const st = [];
-    for (let i = 0; i < px.length; i++) if (isBorder(i) && lab[i] === bg) { lab[i] = -1; st.push(i); }
-    while (st.length) {
-      const i = st.pop(), r = Math.floor(i / w), cc = i % w;
-      for (const [nr, nc] of [[r + 1, cc], [r - 1, cc], [r, cc + 1], [r, cc - 1]]) {
-        if (nr < 0 || nc < 0 || nr >= h || nc >= w) continue;
-        const j = nr * w + nc;
-        if (lab[j] === bg) { lab[j] = -1; st.push(j); }
-      }
+  // голосование внутри клетки; тонкий тёмный контур получает фору, иначе он пропадает
+  const cell = new Array(n).fill(-1), K = cent.length;
+  const meanL = pts.reduce((a, q) => a + q.p[0] * q.w, 0) / pts.reduce((a, q) => a + q.w, 0);
+  const gain = cent.map(q => q[0] < meanL - 0.22 ? 1.5 : 1);
+  for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
+    const v = new Array(K).fill(0); let on = 0;
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) { const p = lab[(r * S + y) * w * S + c * S + x]; if (p) { on++; v[near(p, cent)[0]]++; } }
+    if (on * 2 < S * S) continue;
+    let b = 0; for (let j = 1; j < K; j++) if (v[j] * gain[j] > v[b] * gain[b]) b = j;
+    cell[r * w + c] = b;
+  }
+  const around = i => { const r = Math.floor(i / w), c = i % w, o = []; for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) if ((x || y) && r + y >= 0 && r + y < h && c + x >= 0 && c + x < w) o.push(cell[(r + y) * w + c + x]); return o; };
+  if (!block) for (let pass = 0; pass < 2; pass++) {   // убираем одиночный шум; контрастные точки (глаза, блики) не трогаем
+    const next = cell.slice();
+    for (let i = 0; i < n; i++) {
+      const v = cell[i]; if (v < 0) continue;
+      const a = around(i), same = a.filter(q => q === v).length; if (same > 1) continue;
+      const cnt = {}; a.forEach(q => { if (q >= 0) cnt[q] = (cnt[q] || 0) + 1; });
+      const top = Object.keys(cnt).sort((x, y) => cnt[y] - cnt[x])[0];
+      if (top !== undefined && cnt[top] >= 4 && labD(cent[v], cent[top]) < (same ? 0.015 : 0.05)) next[i] = +top;
     }
+    next.forEach((v, i) => { cell[i] = v; });
   }
-  const used = [...new Set(lab.filter(l => l >= 0))];
+  // цвет из пары клеток — отдельная банка ради точки: отдаём его ближайшему
+  for (let j = 0; j < K; j++) {
+    const m = cell.filter(v => v === j).length; if (!m || m >= 3) continue;
+    let b = -1, bd = Infinity; cent.forEach((q, i) => { if (i !== j && cell.includes(i)) { const v = labD(q, cent[j]); if (v < bd) { bd = v; b = i; } } });
+    if (b >= 0) cell.forEach((v, i) => { if (v === j) cell[i] = b; });
+  }
+  const used = [...new Set(cell.filter(v => v >= 0))];
   if (!used.length) return null;
-  const keys = 'abcdefgh', palette = {};
-  used.forEach((l, j) => { palette[keys[j]] = '#' + cent[l].map(v => Math.round(v).toString(16).padStart(2, '0')).join(''); });
-  const rows = [];
-  for (let r = 0; r < h; r++) {
-    let s = '';
-    for (let cc = 0; cc < w; cc++) { const l = lab[r * w + cc]; s += l < 0 ? '.' : keys[used.indexOf(l)]; }
-    rows.push(s);
-  }
+  const hex = q => {
+    const l = (q[0] + 0.3963 * q[1] + 0.2158 * q[2]) ** 3, m = (q[0] - 0.1056 * q[1] - 0.0639 * q[2]) ** 3, s = (q[0] - 0.0895 * q[1] - 1.2915 * q[2]) ** 3;
+    return '#' + [4.0767 * l - 3.3077 * m + 0.231 * s, -1.2685 * l + 2.6098 * m - 0.3413 * s, -0.0042 * l - 0.7034 * m + 1.7076 * s]
+      .map(v => { v = Math.max(0, Math.min(1, v)); return Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055)).toString(16).padStart(2, '0'); }).join('');
+  };
+  const keys = 'abcdefgh', palette = {}, rows = [];
+  used.forEach((v, j) => { palette[keys[j]] = hex(cent[v]); });
+  for (let r = 0; r < h; r++) rows.push(cell.slice(r * w, r * w + w).map(v => v < 0 ? '.' : keys[used.indexOf(v)]).join(''));
   return { id: 'custom', name: { ru: 'Своя картинка', en: 'Your Picture' }, album: 'custom', palette, rows };
 }
 
@@ -830,48 +886,6 @@ function bomb(r0, c0) {
   hit.forEach(checkDepleted);
 }
 
-// готовая банка сама едет красить: одноцветная и полная (или в ней все капли этого цвета из банок),
-// через 0,5 с после того, как загорелась, если на раме есть место
-function autoSend(dt) {
-  G.autoT = G.autoT || [];
-  G.tubes.forEach((t, i) => {
-    const col = t.length ? t[0].color : -1;
-    const all = col >= 0 && G.tubes.every((u, j) => j === i || !u.some(d => d.color === col));
-    const ok = isMono(t) && !isLocked(i) && (t.length === CAP || all) && !(G.pourFx && (G.pourFx.a === i || G.pourFx.b === i))
-      && BELT_CAP - G.belt.length - G.queue.length >= t.length;
-    G.autoT[i] = ok ? (G.autoT[i] || 0) + dt : 0;
-    if (ok && G.autoT[i] > 0.5) {
-      G.autoT[i] = 0;
-      if (G.sel === i) G.sel = -1;
-      launchFromTube(i);
-    }
-  });
-}
-// автофинал: на картине остался один цвет, и капель этого цвета хватает на все его клетки — картина
-// докрашивается сама волной от центра, капли этого цвета расходуются (checkDepleted их «пыхает»)
-function autoFinal() {
-  if (G.autoFin || G.left <= 0) return;
-  const left = G.remain.map((n, v) => n > 0 ? v : -1).filter(v => v >= 0);
-  if (left.length !== 1) return;
-  const v = left[0];
-  let avail = 0;
-  const add = d => { if (d && d.color === v) avail += d.ammo; };
-  G.tubes.forEach(t => t.forEach(add)); G.belt.forEach(add); G.queue.forEach(add); G.slots.forEach(add);
-  if (avail < G.remain[v]) return;
-  G.autoFin = true;
-  const cells = [];
-  for (let r = 0; r < G.h; r++) for (let c = 0; c < G.w; c++) if (G.grid[r][c] === v) cells.push({ r, c });
-  const r0 = (G.h - 1) / 2, c0 = (G.w - 1) / 2, far = Math.hypot(r0, c0) || 1;
-  cells.forEach(q => {
-    G.grid[q.r][q.c] = -1; G.gridV++; G.ice[q.r][q.c] = 0;
-    const d = Math.hypot(q.r - r0, q.c - c0) / far, dur = 0.2, delay = 0.15 + d * 1.1 + Math.random() * 0.08;
-    const tx = G.gx + (q.c + 0.5) * G.cell, ty = G.gy + (q.r + 0.5) * G.cell;
-    G.proj.push({ x: tx, y: ty - G.cell * 1.2, tx, ty, t: -delay / dur, dur, color: G.colors[v], v, r: q.r, c: q.c, ice: false });
-  });
-  G.left -= G.remain[v]; G.remain[v] = 0; G.dep.add(v);
-  floatText(T('colorDone'), BOARD_X, G.gy + G.cell * G.h * 0.3, G.colors[v], 34);
-  sfx('color');
-}
 function fire(s, t, p, quiet, delay = 0) {
   const v = s.color, tx = G.gx + (t.c + 0.5) * G.cell, ty = G.gy + (t.r + 0.5) * G.cell;
   let iceHit = false;
@@ -1024,8 +1038,6 @@ function update(dt) {
     const boost = !idleBelt ? 1 : G.belt.some(q => reachable(q.color).size) ? 2.2 : 4;
     const steps = Math.max(1, Math.ceil(SPEED * boost * dt / (G.cell * 0.8)));   // мелкими шагами, чтобы не проскочить клетку
     for (let k = 0; k < steps && G.state === 'play'; k++) stepBelt(dt / steps, boost);
-    autoFinal();
-    autoSend(dt);
     if (G.dep.size) { G.dep.forEach(checkDepleted); G.dep.clear(); }
     if (G.left === 0 && G.proj.length === 0) { G.state = 'won'; G.endT = 2.1; SDK.gameplayStop(); sfx('win'); celebrate(); startWave(G.lastCell, -1, 0.5); }
     else if (!hasMoves()) onStuck();
@@ -3383,7 +3395,15 @@ const takeBackBox = () => ({ x: COLX - 125, y: TAKE_Y, w: 250, h: 44 });
 
 // ---------- подсказка для зависшего игрока: рука показывает полезный ход ----------
 // Сама не лезет: только если на мольберте пусто и несколько секунд не было тапов.
-const hintReady = () => !G.belt.length && !G.queue.length && !G.proj.length && G.idle > ((G.opts.level ?? 99) < 12 ? 6 : 15);
+// Капли едут красить только по нажатию игрока. Показали рукой банку и игрок её выбрал — следующий шаг показываем почти сразу.
+function hintReady() {
+  if (G.belt.length || G.queue.length || G.proj.length) { G.hinted = false; return false; }
+  const wait = (G.opts.level ?? 99) < 12 ? 6 : 10;
+  if (G.sel < 0 && G.idle < wait) G.hinted = false;
+  const ready = G.idle > (G.hinted && G.sel >= 0 ? 1.2 : wait);
+  if (ready) G.hinted = true;
+  return ready;
+}
 const canPaint = c => reachable(c).size > 0;
 // лучшее переливание: from — если банка уже выбрана, иначе ищем среди всех
 function bestPour(from = -1) {
@@ -4439,7 +4459,8 @@ $('file').onchange = e => {
     URL.revokeObjectURL(img.src);
     const art = imgToArt(img);
     if (!art) { uiToast(T('badImage')); return; }
-    const P = Object.assign(levelParams(Math.max(3, save.level)), { tutorial: false, intro: null, lock: false });
+    // клеток много, красок до 8 — сложность ровная и мягкая, без льда, замков и скрытых капель, на каком бы уровне ни был игрок
+    const P = { diff: 2, hard: false, boss: false, lock: false, hidden: false, slots: 5, ice: 0, tutorial: false, intro: null };
     startLevel(art, P, { custom: true, seed: Date.now() % 100000 });
   };
   img.src = URL.createObjectURL(f);
